@@ -1,0 +1,85 @@
+rules_version = '2';
+// Firestore Rules untuk Budget-Keluarga (project budget-keluarga-c6807).
+// File ini adalah salinan dari Rules yang aktif di Firebase Console.
+// Kalau mengubah file ini, tempel juga ke Console (Firestore -> Rules -> Publish).
+// Tes otomatis: tests/firestore-rules.test.mjs (jalankan: npm test).
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    // Admin = akun yang punya dokumen admins/{UID} (dibuat manual di Firebase Console)
+    function isAdmin() {
+      return signedIn()
+        && exists(/databases/$(database)/documents/admins/$(request.auth.uid));
+    }
+
+    // Akun aktif = admin, ATAU sudah diaktifkan admin, ATAU akun lama yang sudah punya data
+    // sebelum sistem berbayar (punya settings/categories dan belum punya dokumen subscriptions)
+    function isActive(uid) {
+      return isAdmin()
+        || (exists(/databases/$(database)/documents/subscriptions/$(uid))
+            && get(/databases/$(database)/documents/subscriptions/$(uid)).data.active == true)
+        || (!exists(/databases/$(database)/documents/subscriptions/$(uid))
+            && exists(/databases/$(database)/documents/users/$(uid)/settings/categories));
+    }
+
+    // Data budget: hanya pemiliknya. Menulis/mengubah butuh akun aktif.
+    // Admin TIDAK bisa membaca data keuangan pelanggan.
+    match /users/{uid}/{document=**} {
+      allow read: if signedIn() && request.auth.uid == uid;
+      allow write: if signedIn() && request.auth.uid == uid && isActive(uid);
+    }
+
+    // Status aktivasi: pemilik hanya bisa membaca, yang menulis hanya admin
+    match /subscriptions/{uid} {
+      allow read: if signedIn() && (request.auth.uid == uid || isAdmin());
+      allow write: if isAdmin();
+    }
+
+    // Daftar tunggu aktivasi: user membuat/mengubah miliknya sendiri (status tetap pending)
+    match /signups/{uid} {
+      // Isi signup dari pengguna harus jujur:
+      // - hanya kolom yang dikenal, status selalu 'pending'
+      // - email harus sama dengan email akun yang login (tidak bisa mengaku orang lain)
+      // - catatan pembayaran berupa teks, maksimal 300 karakter
+      // - tanggal daftar/konfirmasi diisi waktu server, tidak bisa dikarang
+      function validSignup(data) {
+        return data.keys().hasOnly(['email', 'status', 'createdAt', 'confirmNote', 'confirmedAt'])
+          && data.status == 'pending'
+          && request.auth.token.email != null
+          && data.email == request.auth.token.email
+          && (!('confirmNote' in data) || (data.confirmNote is string && data.confirmNote.size() <= 300));
+      }
+
+      allow get: if signedIn() && (request.auth.uid == uid || isAdmin());
+      allow list: if isAdmin();
+      allow create: if signedIn() && request.auth.uid == uid
+        && validSignup(request.resource.data)
+        && (!('createdAt' in request.resource.data) || request.resource.data.createdAt == request.time)
+        && (!('confirmedAt' in request.resource.data) || request.resource.data.confirmedAt == request.time);
+      allow update: if isAdmin()
+        || (signedIn() && request.auth.uid == uid
+            && resource.data.status == 'pending'
+            && validSignup(request.resource.data)
+            && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['createdAt'])
+            && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['confirmedAt'])
+                || request.resource.data.confirmedAt == request.time));
+      allow delete: if isAdmin();
+    }
+
+    // Harga & cara bayar: semua orang boleh lihat, hanya admin yang mengubah
+    match /config/{docId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    // Daftar admin: hanya bisa dicek oleh akun itu sendiri, diubah lewat Firebase Console saja
+    match /admins/{uid} {
+      allow get: if signedIn() && request.auth.uid == uid;
+      allow list, write: if false;
+    }
+  }
+}
